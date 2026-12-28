@@ -111,6 +111,27 @@ fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     Command::new(program)
 }
 
+fn extension_host_working_directory() -> Option<PathBuf> {
+    pick_host_working_directory(
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("USERPROFILE").map(PathBuf::from),
+        cfg!(windows),
+    )
+    .filter(|directory| directory.is_dir())
+}
+
+fn pick_host_working_directory(home: Option<PathBuf>, user_profile: Option<PathBuf>, windows: bool) -> Option<PathBuf> {
+    let (preferred, fallback) = if windows { (user_profile, home) } else { (home, user_profile) };
+    preferred.or(fallback).filter(|directory| !directory.as_os_str().is_empty())
+}
+
+fn configure_host_working_directory(command: &mut Command, directory: Option<&Path>) {
+    let Some(directory) = directory else { return };
+    command.current_dir(directory);
+    #[cfg(unix)]
+    command.env("PWD", directory);
+}
+
 #[cfg(target_os = "linux")]
 fn setpriv() -> Option<&'static Path> {
     static SETPRIV: std::sync::OnceLock<Option<&'static Path>> = std::sync::OnceLock::new();
@@ -736,6 +757,8 @@ impl ExtensionHost {
         let mut listener = Listener::bind(&socket_path)?;
 
         let mut command = background_command(runtime.executable());
+        let working_directory = extension_host_working_directory();
+        configure_host_working_directory(&mut command, working_directory.as_deref());
         match std::env::current_exe() {
             Ok(path) => command.env("VSCODE_EXEC_PATH", path),
             Err(_) => command.env_remove("VSCODE_EXEC_PATH"),
@@ -1084,8 +1107,8 @@ mod tests {
         }
     }
 
-    /// The host inherits the app's working directory; a `.env` there must not reach process.env (Bun loads it by
-    /// default, Node does not). Skipped when no supported Bun runs here.
+    /// The host starts in the user's home; a `.env` there must not reach process.env (Bun loads it by default, Node
+    /// does not). Skipped when no supported Bun runs here.
     #[test]
     fn the_bun_host_does_not_load_a_dotenv_from_its_working_directory() {
         let exe = Runtime::Bun.executable();
@@ -1104,6 +1127,26 @@ mod tests {
             .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(String::from_utf8_lossy(&output.stdout), "absent");
+    }
+
+    #[test]
+    fn the_extension_host_working_directory_uses_the_platform_home() {
+        let home = PathBuf::from("/home/rscode");
+        let user_profile = PathBuf::from(r"C:\Users\rscode");
+        assert_eq!(pick_host_working_directory(Some(home.clone()), Some(user_profile.clone()), false), Some(home));
+        assert_eq!(pick_host_working_directory(None, Some(user_profile.clone()), false), Some(user_profile.clone()));
+        assert_eq!(pick_host_working_directory(Some(PathBuf::from("/home/rscode")), Some(user_profile.clone()), true), Some(user_profile));
+        assert_eq!(pick_host_working_directory(Some(PathBuf::from("/home/rscode")), None, true), Some(PathBuf::from("/home/rscode")));
+        assert_eq!(pick_host_working_directory(Some(PathBuf::new()), None, false), None);
+
+        let mut command = Command::new("rscode-test");
+        configure_host_working_directory(&mut command, Some(Path::new("/home/rscode")));
+        assert_eq!(command.get_current_dir(), Some(Path::new("/home/rscode")));
+        #[cfg(unix)]
+        assert_eq!(
+            command.get_envs().find(|(key, _)| *key == "PWD").and_then(|(_, value)| value),
+            Some(std::ffi::OsStr::new("/home/rscode")),
+        );
     }
 
     #[test]
