@@ -271,6 +271,13 @@ fn node_runs(exe: &Path) -> bool {
     version.output().is_ok_and(|output| output.status.success() && parse_version(&String::from_utf8_lossy(&output.stdout)).is_some_and(|version| version >= MIN_NODE_VERSION))
 }
 
+/// A Node 22.12 or newer that can replace Bun after a crash. Only consulted after a host exits, so checking its
+/// version costs nothing on the normal startup path.
+pub fn node_fallback() -> Option<PathBuf> {
+    let node = Runtime::Node.executable();
+    node_runs(&node).then_some(node)
+}
+
 /// The runtime the host starts on. A Bun that does not run at all falls back to a Node that does, as `--node` would
 /// (rscode#1086): even Bun's baseline build needs x86-64-v2. A Bun that runs but is too old is refused by name.
 fn pick_runtime(runtime: Runtime, bun: &Path, node: &Path) -> anyhow::Result<Runtime> {
