@@ -96,11 +96,15 @@ fn showing_extensions_in_a_panel_rebuilds_its_views(cx: &mut gpui::TestAppContex
     let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
     let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+    let user_dir = std::env::temp_dir().join(format!("rscode-extensions-panel-{}-{}", crate::test_name(), std::process::id()));
+    let _ = std::fs::remove_dir_all(&user_dir);
+    std::fs::create_dir_all(&user_dir).unwrap();
 
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.move_view_container(VIEWLET_ID, crate::workbench::layout::Part::Panel, window, cx);
-        workbench.extensions_viewlet.panes.clear();
         workbench.set_part_hidden(crate::workbench::layout::Part::Panel, true, cx);
+        workbench.extensions_viewlet.panes.clear();
+        workbench.set_installed_extensions(Vec::new(), UserExtensions::new(user_dir.clone(), "1.151.0"), Vec::new(), cx);
         workbench.show_view_container(VIEWLET_ID, cx);
     });
     cx.run_until_parked();
@@ -109,6 +113,48 @@ fn showing_extensions_in_a_panel_rebuilds_its_views(cx: &mut gpui::TestAppContex
         assert_eq!(workbench.active_panel_id(), Some(VIEWLET_ID));
         assert!(!workbench.extensions_viewlet.panes.is_empty(), "showing the panel builds the Extensions views");
     });
+    let _ = std::fs::remove_dir_all(user_dir);
+}
+
+/// Toggling a hidden secondary side bar initializes the restored Extensions container only after its scan has run,
+/// and the scan then builds the views if the reveal came first.
+#[gpui::test]
+fn revealing_extensions_in_the_secondary_side_bar_waits_for_the_scan(cx: &mut gpui::TestAppContext) {
+    let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let builtins = vec![exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()];
+    let theme = crate::theme::load_theme(&builtins, "Dark Modern").unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+    let user_dir = std::env::temp_dir().join(format!("rscode-extensions-auxiliary-{}-{}", crate::test_name(), std::process::id()));
+    let _ = std::fs::remove_dir_all(&user_dir);
+    std::fs::create_dir_all(&user_dir).unwrap();
+
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.move_view_container(VIEWLET_ID, crate::workbench::layout::Part::AuxiliaryBar, window, cx);
+        workbench.extensions_viewlet.panes.clear();
+        workbench.set_part_hidden(crate::workbench::layout::Part::AuxiliaryBar, true, cx);
+        workbench.set_part_hidden(crate::workbench::layout::Part::AuxiliaryBar, false, cx);
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.extensions_viewlet.panes.is_empty(), "a reveal before the installed-extension scan does not initialize the views");
+    });
+
+    workbench.update(cx, |workbench, cx| workbench.set_installed_extensions(builtins, UserExtensions::new(user_dir.clone(), "1.151.0"), Vec::new(), cx));
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert!(!workbench.extensions_viewlet.panes.is_empty(), "the scan initializes the visible secondary side bar container");
+    });
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.extensions_viewlet.panes.clear();
+        workbench.set_part_hidden(crate::workbench::layout::Part::AuxiliaryBar, true, cx);
+        workbench.set_part_hidden(crate::workbench::layout::Part::AuxiliaryBar, false, cx);
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert!(!workbench.extensions_viewlet.panes.is_empty(), "revealing the secondary side bar rebuilds the cleared views");
+    });
+    let _ = std::fs::remove_dir_all(user_dir);
 }
 
 /// extensionsViewlet.ts `ExtensionsViewPaneContainer`: the views are panes; an empty `OutdatedExtensionsView`

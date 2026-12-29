@@ -431,7 +431,7 @@ impl Workbench {
         viewlet.bisect = BisectState::read(&self.application_storage.lock().unwrap());
         self.rescan_installed_extensions();
         if self.extensions_view_is_active() {
-            self.ensure_extensions_views(cx);
+            self.show_extensions_views(true, cx);
         }
         self.show_extension_bisect_prompt();
         self.eventually_check_for_updates(UpdateScope::Immediate, cx);
@@ -890,6 +890,13 @@ impl Workbench {
         }
     }
 
+    /// Rebuild the visible Extensions views once the installed-extension scan has run.
+    pub(super) fn ensure_extensions_views_when_ready(&mut self, cx: &mut Context<Self>) {
+        if self.extensions_viewlet.user.is_some() && self.extensions_view_is_active() {
+            self.ensure_extensions_views(cx);
+        }
+    }
+
     /// Whether the Extensions container is the visible view of its part.
     fn extensions_view_is_active(&self) -> bool {
         match self.container_location(VIEWLET_ID) {
@@ -901,11 +908,14 @@ impl Workbench {
 
     /// `search(value)`: the box takes the text and the views show it at once.
     pub(super) fn search_extensions(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_view_container(VIEWLET_ID, cx);
+        let had_views = !self.extensions_viewlet.panes.is_empty();
         self.extensions_viewlet.search.set_value(value.to_owned());
         self.extensions_viewlet.search.select(value.chars().count(), value.chars().count());
+        self.show_view_container(VIEWLET_ID, cx);
         window.focus(&self.extensions_viewlet.search_focus.clone(), cx);
-        self.show_extensions_views(true, cx);
+        if had_views || self.extensions_viewlet.panes.is_empty() {
+            self.show_extensions_views(true, cx);
+        }
     }
 
     /// The search box changed: `triggerSearch` waits 500 ms while the box has text, an empty box shows at once.

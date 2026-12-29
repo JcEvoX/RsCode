@@ -279,7 +279,7 @@ impl Workbench {
             }
         }
         if id == super::extensions_view::VIEWLET_ID {
-            self.ensure_extensions_views(cx);
+            self.ensure_extensions_views_when_ready(cx);
         }
         self.editors_changed(cx);
     }
