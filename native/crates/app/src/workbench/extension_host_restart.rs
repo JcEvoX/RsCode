@@ -279,11 +279,30 @@ impl Workbench {
     /// nativeExtensionService.ts `_onExtensionHostCrashed` once the crashed host is stopped: a new host starts, until the
     /// third crash within 5 minutes asks first, with the choices of a built product.
     fn extension_host_crashed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.use_node_after_bun_crash(exthost::node_fallback) {
-            let status = localize_key(Some("vs/workbench/services/extensions/electron-browser/nativeExtensionService#extensionService.autoRestart"), "The extension host terminated unexpectedly. Restarting...");
-            self.show_status(status.into_owned(), Duration::from_secs(5), window, cx);
-            return self.start_extension_hosts(window, cx);
+        let bun = self.host_launch.as_ref().is_some_and(|launch| matches!(launch.process, HostProcess::Runtime(Runtime::Bun)));
+        if !bun {
+            return self.restart_after_extension_host_crash(window, cx);
         }
+        let crashed_start = self.extension_host_starts;
+        cx.spawn_in(window, async move |workbench, cx| {
+            let node = cx.background_executor().spawn(async { exthost::node_fallback() }).await;
+            let _ = workbench.update_in(cx, |workbench, window, cx| {
+                if workbench.extension_host_starts != crashed_start {
+                    return;
+                }
+                if workbench.use_node_after_bun_crash(node) {
+                    let status = localize_key(Some("vs/workbench/services/extensions/electron-browser/nativeExtensionService#extensionService.autoRestart"), "The extension host terminated unexpectedly. Restarting...");
+                    workbench.show_status(status.into_owned(), Duration::from_secs(5), window, cx);
+                    workbench.start_extension_hosts(window, cx);
+                } else {
+                    workbench.restart_after_extension_host_crash(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn restart_after_extension_host_crash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.extension_host_crashes.register_crash(cx.background_executor().now()) {
             eprintln!("Automatically restarting the extension host.");
             let status = localize_key(Some("vs/workbench/services/extensions/electron-browser/nativeExtensionService#extensionService.autoRestart"), "The extension host terminated unexpectedly. Restarting...");
@@ -316,20 +335,33 @@ impl Workbench {
     /// Bun can abort inside a native N-API module on an unimplemented libuv function before JavaScript can catch it.
     /// The first such exit moves this window to Node when a supported Node is installed; that fallback is not one of
     /// the three crashes that stop automatic restarts.
-    fn use_node_after_bun_crash(&mut self, node: impl FnOnce() -> Option<std::path::PathBuf>) -> bool {
+    fn use_node_after_bun_crash(&mut self, node: Option<std::path::PathBuf>) -> bool {
         let Some(launch) = self.host_launch.as_mut() else {
             return false;
         };
         if !matches!(launch.process, HostProcess::Runtime(Runtime::Bun)) {
             return false;
         }
-        let Some(node) = node() else {
+        let Some(node) = node else {
             return false;
         };
         launch.process = HostProcess::Runtime(Runtime::Node);
         self.extension_host_crashes.clear();
         eprintln!("[Extension Host] The Bun extension host exited unexpectedly; restarting it on Node at {}", node.display());
         true
+    }
+
+    /// The host reports the runtime that actually started, including Bun's startup fallback to Node, so a later
+    /// Node crash is not mistaken for the first Bun crash.
+    pub(crate) fn note_extension_host_runtime(&mut self, start: u32, runtime: Runtime) {
+        if self.extension_host_starts != start || self.extension_host_stopped == Some(start) {
+            return;
+        }
+        if let Some(launch) = self.host_launch.as_mut()
+            && matches!(launch.process, HostProcess::Runtime(_))
+        {
+            launch.process = HostProcess::Runtime(runtime);
+        }
     }
 
     /// The extension under development without its tests: a restarted host does not run them again.

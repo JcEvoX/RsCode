@@ -116,13 +116,13 @@ fn extension_host_working_directory() -> Option<PathBuf> {
         std::env::var_os("HOME").map(PathBuf::from),
         std::env::var_os("USERPROFILE").map(PathBuf::from),
         cfg!(windows),
+        Path::is_dir,
     )
-    .filter(|directory| directory.is_dir())
 }
 
-fn pick_host_working_directory(home: Option<PathBuf>, user_profile: Option<PathBuf>, windows: bool) -> Option<PathBuf> {
+fn pick_host_working_directory(home: Option<PathBuf>, user_profile: Option<PathBuf>, windows: bool, is_directory: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let (preferred, fallback) = if windows { (user_profile, home) } else { (home, user_profile) };
-    preferred.or(fallback).filter(|directory| !directory.as_os_str().is_empty())
+    [preferred, fallback].into_iter().flatten().find(|directory| !directory.as_os_str().is_empty() && is_directory(directory))
 }
 
 fn configure_host_working_directory(command: &mut Command, directory: Option<&Path>) {
@@ -263,16 +263,53 @@ fn bun_version_error(exe: &Path) -> Option<String> {
     }
 }
 
-/// Whether `exe` is a Node the extension host runs on.
-fn node_runs(exe: &Path) -> bool {
-    let mut version = Command::new(exe);
-    version.arg("--version");
-    hide_console(&mut version);
-    version.output().is_ok_and(|output| output.status.success() && parse_version(&String::from_utf8_lossy(&output.stdout)).is_some_and(|version| version >= MIN_NODE_VERSION))
+const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether `exe` is a Node the extension host runs on. A probe that hangs is stopped after `timeout`, so a broken
+/// executable cannot freeze the caller while deciding whether to fall back.
+fn node_runs_within(exe: &Path, timeout: Duration) -> bool {
+    let output_path = std::env::temp_dir().join(format!("rscode-node-version-{}-{}.txt", std::process::id(), unique()));
+    let probe = (|| -> Option<bool> {
+        let output = std::fs::File::create(&output_path).ok()?;
+        let mut command = Command::new(exe);
+        command.arg("--version").stdin(std::process::Stdio::null()).stdout(output).stderr(std::process::Stdio::null());
+        hide_console(&mut command);
+        let mut child = command.spawn().ok()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return Some(false);
+                    }
+                    let version = std::fs::read_to_string(&output_path).ok()?;
+                    return Some(parse_version(&version).is_some_and(|version| version >= MIN_NODE_VERSION));
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(false);
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(false);
+                }
+            }
+        }
+    })();
+    let _ = std::fs::remove_file(output_path);
+    probe.unwrap_or(false)
 }
 
-/// A Node 22.12 or newer that can replace Bun after a crash. Only consulted after a host exits, so checking its
-/// version costs nothing on the normal startup path.
+/// Whether `exe` is a Node the extension host runs on.
+fn node_runs(exe: &Path) -> bool {
+    node_runs_within(exe, NODE_PROBE_TIMEOUT)
+}
+
+/// A Node 22.12 or newer that can replace Bun after a crash. Only consulted asynchronously after a host exits, so
+/// checking its version costs nothing on the normal startup path or the window's main thread.
 pub fn node_fallback() -> Option<PathBuf> {
     let node = Runtime::Node.executable();
     node_runs(&node).then_some(node)
@@ -463,6 +500,7 @@ const EXIT_BOUND: Duration = GRACE_TIME.saturating_add(KILL_WAIT).saturating_add
 pub struct ExtensionHost {
     process: Arc<RunningHost>,
     incoming: Receiver<Incoming>,
+    runtime: Option<Runtime>,
 }
 
 #[derive(Default)]
@@ -782,14 +820,14 @@ impl ExtensionHost {
             .env("DO_NOT_TRACK", "1")
             .envs(options.extra_env);
         hide_console(&mut command);
-        let result = Self::handshake(&mut command, &mut listener, options.inbox, init_data, &mut lifetime);
+        let result = Self::handshake(&mut command, &mut listener, options.inbox, init_data, &mut lifetime, runtime);
         // The listener accepts exactly one connection. Remove its name even when spawn or the handshake failed.
         #[cfg(unix)]
         let _ = std::fs::remove_file(socket_path);
         result
     }
 
-    fn handshake(command: &mut Command, listener: &mut Listener, inbox: Inbox, init_data: &impl serde::Serialize, lifetime: &mut Option<HostLifetime>) -> anyhow::Result<Self> {
+    fn handshake(command: &mut Command, listener: &mut Listener, inbox: Inbox, init_data: &impl serde::Serialize, lifetime: &mut Option<HostLifetime>, runtime: Runtime) -> anyhow::Result<Self> {
         let starting = StartingHost::spawn(command, &inbox)?;
         let stream = accept_with_timeout(listener, Duration::from_secs(30), &inbox.shutdown)?;
         let reader_stream = stream.try_clone()?;
@@ -799,7 +837,7 @@ impl ExtensionHost {
         Self::expect_one_byte(&incoming, MESSAGE_READY)?;
         send_regular(&writer, serde_json::to_vec(init_data)?);
         Self::expect_one_byte(&incoming, MESSAGE_INITIALIZED)?;
-        Ok(Self { process: starting.finish(lifetime, writer, &shutdown)?, incoming })
+        Ok(Self { process: starting.finish(lifetime, writer, &shutdown)?, incoming, runtime: Some(runtime) })
     }
 
     fn expect_one_byte(incoming: &Receiver<Incoming>, expected: u8) -> anyhow::Result<()> {
@@ -818,6 +856,11 @@ impl ExtensionHost {
     /// Sends one Regular message (an RPC message after the handshake).
     pub fn send(&self, data: Vec<u8>) {
         send_regular(&self.process.writer, data);
+    }
+
+    /// The runtime that actually started the host, after any supported fallback from Bun to Node.
+    pub fn runtime(&self) -> Option<Runtime> {
+        self.runtime
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Option<Incoming> {
@@ -867,7 +910,7 @@ impl ExtensionHost {
         command.args(args).stdout(std::process::Stdio::null());
         hide_console(&mut command);
         let (child, job) = BackgroundJob::spawn(&mut command).unwrap();
-        (ExtensionHost { process: RunningHost::new(shutdown.0.id, child, job, None, writer, Duration::ZERO), incoming }, peer)
+        (ExtensionHost { process: RunningHost::new(shutdown.0.id, child, job, None, writer, Duration::ZERO), incoming, runtime: None }, peer)
     }
 }
 
@@ -879,7 +922,7 @@ impl ExtensionHost {
         let Inbox { shutdown, receiver: incoming } = inbox;
         spawn_reader(stream, writer.clone(), shutdown.0.sender.clone());
         let lifetime = Some(HostLifetime::register().unwrap());
-        ExtensionHost { process: RunningHost::new(shutdown.0.id, child, BackgroundJob {}, lifetime, writer, grace), incoming }
+        ExtensionHost { process: RunningHost::new(shutdown.0.id, child, BackgroundJob {}, lifetime, writer, grace), incoming, runtime: None }
     }
 }
 
@@ -1140,11 +1183,17 @@ mod tests {
     fn the_extension_host_working_directory_uses_the_platform_home() {
         let home = PathBuf::from("/home/rscode");
         let user_profile = PathBuf::from(r"C:\Users\rscode");
-        assert_eq!(pick_host_working_directory(Some(home.clone()), Some(user_profile.clone()), false), Some(home));
-        assert_eq!(pick_host_working_directory(None, Some(user_profile.clone()), false), Some(user_profile.clone()));
-        assert_eq!(pick_host_working_directory(Some(PathBuf::from("/home/rscode")), Some(user_profile.clone()), true), Some(user_profile));
-        assert_eq!(pick_host_working_directory(Some(PathBuf::from("/home/rscode")), None, true), Some(PathBuf::from("/home/rscode")));
-        assert_eq!(pick_host_working_directory(Some(PathBuf::new()), None, false), None);
+        let any_directory = |_: &Path| true;
+        assert_eq!(pick_host_working_directory(Some(home.clone()), Some(user_profile.clone()), false, any_directory), Some(home.clone()));
+        assert_eq!(pick_host_working_directory(None, Some(user_profile.clone()), false, any_directory), Some(user_profile.clone()));
+        assert_eq!(pick_host_working_directory(Some(home.clone()), Some(user_profile.clone()), true, any_directory), Some(user_profile.clone()));
+        assert_eq!(pick_host_working_directory(Some(home.clone()), None, true, any_directory), Some(home.clone()));
+        assert_eq!(pick_host_working_directory(Some(PathBuf::new()), None, false, any_directory), None);
+        assert_eq!(
+            pick_host_working_directory(Some(PathBuf::from("/missing")), Some(user_profile.clone()), false, |directory| directory == user_profile.as_path()),
+            Some(user_profile),
+            "an unusable preferred variable falls back to the other home",
+        );
 
         let mut command = Command::new("rscode-test");
         configure_host_working_directory(&mut command, Some(Path::new("/home/rscode")));
@@ -1154,6 +1203,19 @@ mod tests {
             command.get_envs().find(|(key, _)| *key == "PWD").and_then(|(_, value)| value),
             Some(std::ffi::OsStr::new("/home/rscode")),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_node_version_probe_times_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("rscode-hanging-node-{}", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        assert!(!node_runs_within(&path, Duration::from_millis(50)));
+        assert!(started.elapsed() < Duration::from_secs(2), "the probe is killed instead of blocking");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

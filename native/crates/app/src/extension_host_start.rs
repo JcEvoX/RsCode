@@ -136,6 +136,10 @@ impl Workbench {
                 if line == EXITED_LINE || (handshake_done && line.starts_with(FAILED_PREFIX)) {
                     let _ = workbench.update_in(cx, |workbench, window, cx| workbench.extension_host_exited(start, window, cx));
                 }
+                if let Some(runtime) = line.strip_prefix(HOST_RUNTIME_PREFIX) {
+                    let runtime = if runtime == "node" { Runtime::Node } else { Runtime::Bun };
+                    let _ = workbench.update(cx, |workbench, _| workbench.note_extension_host_runtime(start, runtime));
+                }
                 if line.starts_with(HANDSHAKE_PREFIX) {
                     handshake_done = true;
                     let _ = workbench.update(cx, |workbench, cx| {
@@ -234,6 +238,12 @@ fn run_extension_host(
             host
         }
     };
+    if host_debug.port.is_none()
+        && let Some(runtime) = host.runtime()
+    {
+        let runtime = if runtime == Runtime::Node { "node" } else { "bun" };
+        let _ = status.unbounded_send(format!("{HOST_RUNTIME_PREFIX}{runtime}"));
+    }
     let _ = status.unbounded_send(format!("{HANDSHAKE_PREFIX}{}", host.pid()));
     let mut session = Session::new(host);
     let folders: Vec<WorkspaceFolder> = workspace.iter().flat_map(|workspace| workspace.folders.clone()).collect();
@@ -298,6 +308,7 @@ fn run_extension_host(
 
 const ACTIVATED_PREFIX: &str = "eager extensions activated: ";
 const HANDSHAKE_PREFIX: &str = "handshake done, pid ";
+const HOST_RUNTIME_PREFIX: &str = "extension host runtime: ";
 const EXITED_LINE: &str = "extension host exited";
 const FAILED_PREFIX: &str = "extension host failed: ";
 const TESTS_EXIT_PREFIX: &str = "extension tests exit ";
