@@ -38,7 +38,23 @@ pub(crate) fn normalized_uri_scheme(value: &str) -> Option<String> {
     // These schemes already have workbench or web semantics and must not become an extension protocol.
     if matches!(
         scheme.as_str(),
-        "about" | "blob" | "command" | "data" | "file" | "ftp" | "ftps" | "http" | "https" | "internal" | "javascript" | "mailto" | "tel" | "ws" | "wss"
+        "about"
+            | "blob"
+            | "command"
+            | "data"
+            | "file"
+            | "ftp"
+            | "ftps"
+            | "http"
+            | "https"
+            | "internal"
+            | "javascript"
+            | "mailto"
+            | "tel"
+            | "untitled"
+            | "vscode-userdata"
+            | "ws"
+            | "wss"
     ) {
         return None;
     }
@@ -337,7 +353,7 @@ mod tests {
         assert_eq!(normalized_uri_scheme("VSCode://"), Some("vscode".into()));
         assert_eq!(normalized_uri_scheme("cursor:"), Some("cursor".into()));
         assert_eq!(normalized_uri_scheme("vscode-insiders"), Some("vscode-insiders".into()));
-        for invalid in ["", "1vscode", "vscode/path", "https", "file", "command", "internal"] {
+        for invalid in ["", "1vscode", "vscode/path", "https", "file", "command", "internal", "untitled", "vscode-userdata"] {
             assert_eq!(normalized_uri_scheme(invalid), None, "{invalid}");
         }
         assert_eq!(configured_uri_scheme_value(Some(&json!("VSCode://"))), "vscode");

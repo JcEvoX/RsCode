@@ -10,12 +10,27 @@ use super::{desktop_entry, mimeapps_default, off_thread, remove_mimeapps_associa
 
 const HANDLER_ID: &str = "rscode-uri-handler.desktop";
 
-pub(super) fn attach(scheme: &str, previous: Option<Value>) -> oneshot::Receiver<Result<Value, String>> {
+pub(super) fn previous(scheme: &str, previous: Option<Value>) -> oneshot::Receiver<Result<Value, String>> {
     let scheme = scheme.to_owned();
-    off_thread(move || attach_now(&scheme, previous.as_ref()))
+    off_thread(move || previous_now(&scheme, previous))
 }
 
-fn attach_now(scheme: &str, previous: Option<&Value>) -> Result<Value, String> {
+fn previous_now(scheme: &str, previous: Option<Value>) -> Result<Value, String> {
+    let mime_type = mime_type(scheme);
+    let current = current_default(&mime_type);
+    if current.as_deref() == Some(HANDLER_ID) {
+        Ok(previous.unwrap_or(Value::Null))
+    } else {
+        Ok(current.map_or(Value::Null, Value::String))
+    }
+}
+
+pub(super) fn attach(scheme: &str) -> oneshot::Receiver<Result<(), String>> {
+    let scheme = scheme.to_owned();
+    off_thread(move || attach_now(&scheme))
+}
+
+fn attach_now(scheme: &str) -> Result<(), String> {
     let mime_type = mime_type(scheme);
     let executable = current_executable()?;
     let directory = data_home()?.join("applications");
@@ -25,13 +40,8 @@ fn attach_now(scheme: &str, previous: Option<&Value>) -> Result<Value, String> {
     let desktop_current = std::fs::read_to_string(&desktop).is_ok_and(|contents| contents == entry);
     let current = current_default(&mime_type);
     let current_is_ours = current.as_deref() == Some(HANDLER_ID);
-    let previous = if current_is_ours {
-        previous.cloned().unwrap_or(Value::Null)
-    } else {
-        current.map_or(Value::Null, Value::String)
-    };
     if current_is_ours && desktop_current {
-        return Ok(previous);
+        return Ok(());
     }
     std::fs::write(&desktop, entry).map_err(|error| format!("writing {}: {error}", desktop.display()))?;
     update_desktop_database(&directory);
@@ -41,7 +51,7 @@ fn attach_now(scheme: &str, previous: Option<&Value>) -> Result<Value, String> {
         }
         return Err(error);
     }
-    Ok(previous)
+    Ok(())
 }
 
 pub(super) fn detach(scheme: &str, previous: Value) -> oneshot::Receiver<Result<(), String>> {

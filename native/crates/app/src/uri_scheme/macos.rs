@@ -9,7 +9,7 @@ use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSString, NSURL};
 use serde_json::Value;
 
-pub(super) fn attach(scheme: &str, previous: Option<Value>) -> oneshot::Receiver<Result<Value, String>> {
+pub(super) fn previous(scheme: &str, previous: Option<Value>) -> oneshot::Receiver<Result<Value, String>> {
     let application = match current_application() {
         Ok(application) => application,
         Err(error) => return completed(Err(error)),
@@ -18,10 +18,22 @@ pub(super) fn attach(scheme: &str, previous: Option<Value>) -> oneshot::Receiver
     if current.as_deref().is_some_and(|handler| same_application(handler, &application)) {
         return completed(Ok(previous.unwrap_or(Value::Null)));
     }
+    completed(Ok(current.map_or(Value::Null, |path| Value::String(path.to_string_lossy().into_owned()))))
+}
+
+pub(super) fn attach(scheme: &str) -> oneshot::Receiver<Result<(), String>> {
+    let application = match current_application() {
+        Ok(application) => application,
+        Err(error) => return completed(Err(error)),
+    };
+    let current = handler_for_scheme(scheme);
+    if current.as_deref().is_some_and(|handler| same_application(handler, &application)) {
+        return completed(Ok(()));
+    }
     if let Err(error) = declares_scheme(&application, scheme) {
         return completed(Err(error));
     }
-    set_handler(&application, scheme, current.map_or(Value::Null, |path| Value::String(path.to_string_lossy().into_owned())))
+    set_handler(&application, scheme, ())
 }
 
 pub(super) fn detach(scheme: &str, previous: Value) -> oneshot::Receiver<Result<(), String>> {

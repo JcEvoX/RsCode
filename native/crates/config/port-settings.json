@@ -77,7 +77,7 @@
     "pattern": "^[A-Za-z][A-Za-z0-9+.-]*(?::|://)?$",
     "patternErrorMessage": "Enter a URI scheme such as `vscode` or `rscode`, optionally followed by `://`.",
     "default": "rscode",
-    "description": "RSCode: The URI scheme used by extension authentication callbacks and exposed as `vscode.env.uriScheme`. Set it to `vscode` for providers that only accept `vscode://` callback URLs. Enter the scheme or the complete prefix, such as `vscode` or `vscode://`. Linux and Windows register any other valid scheme; reserved web and workbench schemes fall back to `rscode`. macOS registers only schemes declared by the application bundle (`rscode` and `vscode`). Restart the extension host after changing it.",
+    "description": "RSCode: The URI scheme used by extension authentication callbacks and exposed as `vscode.env.uriScheme`. Set it to `vscode` for providers that only accept `vscode://` callback URLs. Enter the scheme or the complete prefix, such as `vscode` or `vscode://`. Linux and Windows register any other valid scheme; reserved web, workbench, and document schemes fall back to `rscode`. macOS registers only schemes declared by the application bundle (`rscode` and `vscode`). Restart the extension host after changing it.",
     "scope": 1,
     "section": { "id": "application", "title": "Application", "order": 100 },
     "restricted": false

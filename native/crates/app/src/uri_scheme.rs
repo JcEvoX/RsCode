@@ -92,33 +92,55 @@ async fn register(request: Request) {
         return;
     }
     let saved = read_registration(&state_file);
-    let previous = saved.as_ref().filter(|registration| registration.scheme == request.scheme).map(|registration| registration.previous.clone());
     if let Some(older) = saved.as_ref().filter(|registration| registration.scheme != request.scheme) {
         let restored = match platform::detach(&older.scheme, older.previous.clone()).await {
             Ok(result) => result,
             Err(_) => Err("the registration worker stopped".to_owned()),
         };
-        match restored {
-            Ok(()) => clear_registration(&state_file),
-            Err(error) => {
-                eprintln!("[uriScheme] restoring {}: {error}", older.scheme);
-                return;
-            }
+        if let Err(error) = restored {
+            eprintln!("[uriScheme] restoring {}: {error}", older.scheme);
+            return;
+        }
+        if let Err(error) = clear_registration(&state_file) {
+            eprintln!("[uriScheme] clearing the restored {} registration: {error}", older.scheme);
+            return;
         }
     }
-    match platform::attach(&request.scheme, previous).await {
-        Ok(Ok(previous_handler)) => {
-            let registration = Registration { scheme: request.scheme, previous: previous_handler };
-            let value = serde_json::to_value(registration).expect("a URI scheme registration serializes");
-            FileStorage::open(&state_file).set_item(STORAGE_KEY, Some(value));
+    let saved_previous = saved.as_ref().filter(|registration| registration.scheme == request.scheme).map(|registration| registration.previous.clone());
+    let previous = match platform::previous(&request.scheme, saved_previous).await {
+        Ok(Ok(previous)) => previous,
+        Ok(Err(error)) => {
+            eprintln!("[uriScheme] reading the handler for {}: {error}", request.scheme);
+            return;
         }
+        Err(_) => {
+            eprintln!("[uriScheme] reading the handler for {}: the registration worker stopped", request.scheme);
+            return;
+        }
+    };
+    let registration = Registration { scheme: request.scheme.clone(), previous };
+    if let Err(error) = write_registration(&state_file, &registration) {
+        eprintln!("[uriScheme] saving recovery data for {}: {error}", request.scheme);
+        return;
+    }
+    match platform::attach(&request.scheme).await {
+        Ok(Ok(())) => {}
         Ok(Err(error)) => eprintln!("[uriScheme] registering {}: {error}", request.scheme),
         Err(_) => eprintln!("[uriScheme] registering {}: the registration worker stopped", request.scheme),
     }
 }
 
-fn clear_registration(state_file: &Path) {
-    FileStorage::open(state_file).set_item(STORAGE_KEY, None);
+fn write_registration(state_file: &Path, registration: &Registration) -> Result<(), String> {
+    let value = serde_json::to_value(registration).expect("a URI scheme registration serializes");
+    FileStorage::open(state_file).try_set_item(STORAGE_KEY, Some(value)).map_err(|error| error.to_string())
+}
+
+fn clear_registration(state_file: &Path) -> Result<(), String> {
+    let mut storage = FileStorage::open(state_file);
+    if storage.get_item(STORAGE_KEY).is_none() {
+        return Ok(());
+    }
+    storage.try_set_item(STORAGE_KEY, None).map_err(|error| error.to_string())
 }
 
 fn read_registration(state_file: &Path) -> Option<Registration> {
@@ -137,20 +159,35 @@ fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> o
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn desktop_executable(executable: &Path) -> String {
-    let mut quoted = String::from("\"");
-    for character in executable.to_string_lossy().chars() {
+fn desktop_entry_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
         match character {
-            '\\' => quoted.push_str("\\\\"),
-            '"' => quoted.push_str("\\\""),
-            '`' => quoted.push_str("\\`"),
-            '$' => quoted.push_str("\\$"),
-            '%' => quoted.push_str("%%"),
-            character => quoted.push(character),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character => escaped.push(character),
         }
     }
-    quoted.push_str("\" --open-url %U");
-    quoted
+    escaped
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_executable(executable: &Path) -> String {
+    let mut argument = String::from("\"");
+    for character in executable.to_string_lossy().chars() {
+        match character {
+            '\\' => argument.push_str("\\\\"),
+            '"' => argument.push_str("\\\""),
+            '`' => argument.push_str("\\`"),
+            '$' => argument.push_str("\\$"),
+            '%' => argument.push_str("%%"),
+            character => argument.push(character),
+        }
+    }
+    argument.push('"');
+    format!("{} --open-url %U", desktop_entry_escape(&argument))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -294,8 +331,26 @@ mod tests {
     #[test]
     fn a_linux_handler_quotes_the_executable_and_its_scheme() {
         let entry = desktop_entry(Path::new("/opt/RSCode $100%/rscode"), "vscode", "RSCode");
-        assert!(entry.contains("Exec=\"/opt/RSCode \\$100%%/rscode\" --open-url %U\n"));
+        assert!(entry.contains("Exec=\"/opt/RSCode \\\\$100%%/rscode\" --open-url %U\n"));
         assert!(entry.contains("MimeType=x-scheme-handler/vscode;\n"));
+    }
+
+    #[test]
+    fn a_linux_handler_applies_desktop_entry_and_exec_escaping() {
+        let entry = desktop_entry(Path::new("/opt/RSCode $`\"\\100%/rscode"), "vscode", "RSCode");
+        assert!(entry.contains(r#"Exec="/opt/RSCode \\$\\`\\"\\\\100%%/rscode" --open-url %U"#));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn glib_parses_the_linux_handler_exec_line() {
+        let executable = "/opt/RSCode $`\"\\100%/rscode";
+        let entry = desktop_entry(Path::new(executable), "vscode", "RSCode");
+        let file = gtk::glib::KeyFile::new();
+        file.load_from_data(&entry, gtk::glib::KeyFileFlags::NONE).unwrap();
+        let exec = file.string("Desktop Entry", "Exec").unwrap();
+        let arguments: Vec<String> = gtk::glib::shell_parse_argv(exec.as_str()).unwrap().into_iter().map(|argument| argument.to_string_lossy().into_owned()).collect();
+        assert_eq!(arguments, [executable, "--open-url", "%U"]);
     }
 
     #[test]
