@@ -312,8 +312,25 @@ fn node_runs(exe: &Path) -> bool {
 /// A Node 22.12 or newer that can replace Bun after a crash. Only consulted asynchronously after a host exits, so
 /// checking its version costs nothing on the normal startup path or the window's main thread.
 pub fn node_fallback() -> Option<PathBuf> {
-    let node = Runtime::Node.executable();
+    let node = resolve_executable(&Runtime::Node.executable(), std::env::var_os("PATH").as_deref(), &std::env::current_dir().ok()?)?;
     node_runs(&node).then_some(node)
+}
+
+/// Resolves an executable name against PATH and the current directory, so a later start from another working
+/// directory runs the same binary this process verified.
+fn resolve_executable(path: &Path, path_env: Option<&std::ffi::OsStr>, cwd: &Path) -> Option<PathBuf> {
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    if path.components().count() > 1 {
+        let candidate = cwd.join(path);
+        return candidate.is_file().then_some(candidate);
+    }
+    std::env::split_paths(path_env?).filter_map(|directory| {
+        let directory = if directory.is_absolute() { directory } else { cwd.join(directory) };
+        let candidate = directory.join(path);
+        candidate.is_file().then_some(candidate)
+    }).next()
 }
 
 /// The runtime the host starts on. A Bun that does not run at all falls back to a Node that does, as `--node` would
@@ -790,6 +807,11 @@ pub struct HostOptions<'a> {
 impl ExtensionHost {
     /// Starts the host and completes the handshake with `init_data` (an `IExtensionHostInitData`).
     pub fn start(options: HostOptions, init_data: &impl serde::Serialize) -> anyhow::Result<Self> {
+        Self::start_with_executable(options, None, init_data)
+    }
+
+    /// Starts the host with an already verified runtime executable, when a crash fallback picked one.
+    pub fn start_with_executable(options: HostOptions, executable: Option<&Path>, init_data: &impl serde::Serialize) -> anyhow::Result<Self> {
         anyhow::ensure!(!options.inbox.shutdown.is_closed(), "extension host session closed");
         let runtime = check_bun_version(options.runtime)?;
         let mut lifetime = Some(HostLifetime::register()?);
@@ -802,7 +824,8 @@ impl ExtensionHost {
         let socket_path = PathBuf::from(pipe::random_ipc_handle());
         let mut listener = Listener::bind(&socket_path)?;
 
-        let mut command = background_command(runtime.executable());
+        let executable = executable.map_or_else(|| runtime.executable(), Path::to_path_buf);
+        let mut command = background_command(executable);
         let working_directory = extension_host_working_directory();
         configure_host_working_directory(&mut command, working_directory.as_deref());
         match std::env::current_exe() {
@@ -1217,6 +1240,22 @@ mod tests {
         assert!(!node_runs_within(&path, Duration::from_millis(50)));
         assert!(started.elapsed() < Duration::from_secs(2), "the probe is killed instead of blocking");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_node_executable_is_resolved_before_the_probe() {
+        let dir = std::env::temp_dir().join(format!("rscode-node-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = format!("node{}", std::env::consts::EXE_SUFFIX);
+        let node = dir.join(&name);
+        std::fs::write(&node, "").unwrap();
+        let path_env = std::ffi::OsString::from(dir.as_os_str());
+        let cwd = Path::new("/different/working/directory");
+        assert_eq!(resolve_executable(Path::new(&name), Some(&path_env), cwd), Some(node.clone()));
+        assert_eq!(resolve_executable(&node, None, cwd), Some(node));
+        assert_eq!(resolve_executable(Path::new(&name), None, cwd), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

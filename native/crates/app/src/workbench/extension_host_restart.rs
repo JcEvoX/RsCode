@@ -352,9 +352,10 @@ impl Workbench {
         let Some(node) = node else {
             return false;
         };
-        launch.process = HostProcess::Runtime(Runtime::Node);
-        self.extension_host_crashes.clear();
         eprintln!("[Extension Host] The Bun extension host exited unexpectedly; restarting it on Node at {}", node.display());
+        launch.process = HostProcess::Runtime(Runtime::Node);
+        launch.node_executable = Some(node);
+        self.extension_host_crashes.clear();
         true
     }
 
@@ -368,6 +369,9 @@ impl Workbench {
             && matches!(launch.process, HostProcess::Runtime(_))
         {
             launch.process = HostProcess::Runtime(runtime);
+            if runtime == Runtime::Bun {
+                launch.node_executable = None;
+            }
         }
     }
 

@@ -73,7 +73,7 @@ fn silent_host_window<'a>(cx: &'a mut TestAppContext, name: &str) -> (gpui::Enti
     let (opened, host_opened) = std::sync::mpsc::channel();
     workbench.update(cx, |workbench, _| {
         workbench.extensions_viewlet.user = Some(exthost::extension_management::UserExtensions::new(dir.join("extensions"), "1.148.0"));
-        workbench.host_launch = Some(HostLaunch { process: HostProcess::Silent(opened), user_data: dir.join("user-data") });
+        workbench.host_launch = Some(HostLaunch { process: HostProcess::Silent(opened), node_executable: None, user_data: dir.join("user-data") });
     });
     (workbench, cx, host_opened, dir)
 }
@@ -321,12 +321,13 @@ fn a_bun_crash_switches_to_node_without_consuming_the_crash_allowance(cx: &mut T
     let (workbench, _, _, dir) = silent_host_window(cx, "bun-fallback");
     let node = PathBuf::from("/fixture/node");
     workbench.update(cx, |workbench, _| {
-        workbench.host_launch = Some(HostLaunch { process: HostProcess::Runtime(Runtime::Bun), user_data: workbench.host_launch.as_ref().unwrap().user_data.clone() });
+        workbench.host_launch = Some(HostLaunch { process: HostProcess::Runtime(Runtime::Bun), node_executable: None, user_data: workbench.host_launch.as_ref().unwrap().user_data.clone() });
         let now = Instant::now();
         assert!(workbench.extension_host_crashes.register_crash(now));
         assert!(workbench.extension_host_crashes.register_crash(now));
-        assert!(workbench.use_node_after_bun_crash(Some(node)));
+        assert!(workbench.use_node_after_bun_crash(Some(node.clone())));
         assert!(matches!(workbench.host_launch.as_ref().unwrap().process, HostProcess::Runtime(Runtime::Node)));
+        assert_eq!(workbench.host_launch.as_ref().unwrap().node_executable.as_deref(), Some(node.as_path()));
         assert!(workbench.extension_host_crashes.recent.is_empty());
     });
     let _ = std::fs::remove_dir_all(dir);
@@ -338,11 +339,11 @@ fn node_fallback_does_not_replace_node_or_run_without_node(cx: &mut TestAppConte
     let (workbench, _, _, dir) = silent_host_window(cx, "node-fallback-off");
     workbench.update(cx, |workbench, _| {
         let user_data = workbench.host_launch.as_ref().unwrap().user_data.clone();
-        workbench.host_launch = Some(HostLaunch { process: HostProcess::Runtime(Runtime::Node), user_data });
+        workbench.host_launch = Some(HostLaunch { process: HostProcess::Runtime(Runtime::Node), node_executable: None, user_data });
         assert!(!workbench.use_node_after_bun_crash(Some(PathBuf::from("/fixture/node"))));
         assert!(matches!(workbench.host_launch.as_ref().unwrap().process, HostProcess::Runtime(Runtime::Node)));
         let user_data = workbench.host_launch.as_ref().unwrap().user_data.clone();
-        workbench.host_launch = Some(HostLaunch { process: HostProcess::Runtime(Runtime::Bun), user_data });
+        workbench.host_launch = Some(HostLaunch { process: HostProcess::Runtime(Runtime::Bun), node_executable: None, user_data });
         assert!(!workbench.use_node_after_bun_crash(None));
         assert!(matches!(workbench.host_launch.as_ref().unwrap().process, HostProcess::Runtime(Runtime::Bun)));
     });
@@ -356,7 +357,7 @@ fn the_started_host_runtime_is_recorded_for_later_crashes(cx: &mut TestAppContex
     let (workbench, _, _, dir) = silent_host_window(cx, "started-runtime");
     workbench.update(cx, |workbench, _| {
         let user_data = workbench.host_launch.as_ref().unwrap().user_data.clone();
-        workbench.host_launch = Some(HostLaunch { process: HostProcess::Runtime(Runtime::Bun), user_data });
+        workbench.host_launch = Some(HostLaunch { process: HostProcess::Runtime(Runtime::Bun), node_executable: None, user_data });
         let start = workbench.extension_host_starts;
         workbench.note_extension_host_runtime(start + 1, Runtime::Node);
         assert!(matches!(workbench.host_launch.as_ref().unwrap().process, HostProcess::Runtime(Runtime::Bun)));

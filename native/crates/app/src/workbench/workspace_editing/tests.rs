@@ -276,6 +276,7 @@ fn a_workspace_stop_cancels_a_pending_bun_crash_recovery(cx: &mut TestAppContext
     let backup_done = workbench.update_in(cx, |workbench, window, cx| {
         workbench.host_launch = Some(crate::extension_host_start::HostLaunch {
             process: crate::extension_host_start::HostProcess::Runtime(exthost::Runtime::Bun),
+            node_executable: None,
             user_data: dir.join("user-data"),
         });
         workbench.node_fallback_test = Some(node_lookup);

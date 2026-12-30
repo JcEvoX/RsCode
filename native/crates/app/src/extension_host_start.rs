@@ -41,6 +41,8 @@ use crate::{main_thread_commands, main_thread_status_bar, perf, product};
 #[derive(Clone)]
 pub(crate) struct HostLaunch {
     pub process: HostProcess,
+    /// The Node executable verified for a crash fallback; every restart before another choice runs this same path.
+    pub node_executable: Option<PathBuf>,
     /// `--user-data-dir`, whose `User` folder has the settings and the global storage.
     pub user_data: PathBuf,
 }
@@ -229,7 +231,7 @@ fn run_extension_host(
             };
             let nls = crate::nls::extension_host_env(exthost::language_packs::nls());
             let extra_env = std::iter::once(nls).chain(host_debug.env).chain(files::unc::utility_process_env()).collect();
-            ExtensionHost::start(HostOptions { runtime, entry: &entry, extra_env, extra_args, inbox }, &init)?
+            ExtensionHost::start_with_executable(HostOptions { runtime, entry: &entry, extra_env, extra_args, inbox }, launch.node_executable.as_deref(), &init)?
         }
         #[cfg(test)]
         HostProcess::Silent(opened) => {
