@@ -270,7 +270,8 @@ const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 fn node_runs_within(exe: &Path, timeout: Duration) -> bool {
     let output_path = std::env::temp_dir().join(format!("rscode-node-version-{}-{}.txt", std::process::id(), unique()));
     let probe = (|| -> Option<bool> {
-        let output = std::fs::File::create(&output_path).ok()?;
+        let _ = std::fs::remove_file(&output_path);
+        let output = std::fs::OpenOptions::new().write(true).create_new(true).open(&output_path).ok()?;
         let mut command = Command::new(exe);
         command.arg("--version").stdin(std::process::Stdio::null()).stdout(output).stderr(std::process::Stdio::null());
         hide_console(&mut command);

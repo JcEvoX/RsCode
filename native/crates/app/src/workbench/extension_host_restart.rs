@@ -139,6 +139,7 @@ impl Workbench {
     }
 
     pub(super) fn stop_extension_host(&mut self, cx: &mut Context<Self>) {
+        self.extension_host_generation += 1;
         self.extension_locks.dispose(cx);
         self.host.stop_extension_host();
         if let Some(host) = &self.lifecycle.host_shutdown {
@@ -249,6 +250,7 @@ impl Workbench {
     /// attach to its inspector port.
     pub fn extension_host_started(&mut self, cx: &mut App) -> u32 {
         self.extension_host_starts += 1;
+        self.extension_host_generation += 1;
         super::host::attach_extension_host_session(&self.extension_host_debug, cx);
         self.extension_host_starts
     }
@@ -283,11 +285,16 @@ impl Workbench {
         if !bun {
             return self.restart_after_extension_host_crash(window, cx);
         }
-        let crashed_start = self.extension_host_starts;
+        let crashed_generation = self.extension_host_generation;
+        #[cfg(test)]
+        let test_lookup = self.node_fallback_test.take();
         cx.spawn_in(window, async move |workbench, cx| {
+            #[cfg(test)]
+            let node = if let Some(lookup) = test_lookup { lookup.await.ok().flatten() } else { cx.background_executor().spawn(async { exthost::node_fallback() }).await };
+            #[cfg(not(test))]
             let node = cx.background_executor().spawn(async { exthost::node_fallback() }).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
-                if workbench.extension_host_starts != crashed_start {
+                if workbench.extension_host_generation != crashed_generation {
                     return;
                 }
                 if workbench.use_node_after_bun_crash(node) {
