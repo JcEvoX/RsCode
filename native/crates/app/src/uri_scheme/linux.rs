@@ -6,23 +6,19 @@ use std::process::Command;
 use futures::channel::oneshot;
 use serde_json::Value;
 
-use super::{desktop_entry, mimeapps_default, off_thread, remove_mimeapps_association, set_mimeapps_default};
+use super::{
+    HANDLER_ID, LinuxDetach, Registration, desktop_entry, linux_detach_plan, linux_previous, mimeapps_default, off_thread, remove_mimeapps_association,
+    set_mimeapps_default,
+};
 
-const HANDLER_ID: &str = "rscode-uri-handler.desktop";
-
-pub(super) fn previous(scheme: &str, previous: Option<Value>) -> oneshot::Receiver<Result<Value, String>> {
+pub(super) fn previous(scheme: &str, saved: Option<Registration>) -> oneshot::Receiver<Result<Value, String>> {
     let scheme = scheme.to_owned();
-    off_thread(move || previous_now(&scheme, previous))
+    off_thread(move || previous_now(&scheme, saved))
 }
 
-fn previous_now(scheme: &str, previous: Option<Value>) -> Result<Value, String> {
+fn previous_now(scheme: &str, saved: Option<Registration>) -> Result<Value, String> {
     let mime_type = mime_type(scheme);
-    let current = current_default(&mime_type);
-    if current.as_deref() == Some(HANDLER_ID) {
-        Ok(previous.unwrap_or(Value::Null))
-    } else {
-        Ok(current.map_or(Value::Null, Value::String))
-    }
+    Ok(linux_previous(current_default(&mime_type), saved.map(|registration| registration.previous)))
 }
 
 pub(super) fn attach(scheme: &str) -> oneshot::Receiver<Result<(), String>> {
@@ -54,19 +50,18 @@ fn attach_now(scheme: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn detach(scheme: &str, previous: Value) -> oneshot::Receiver<Result<(), String>> {
+pub(super) fn detach(scheme: &str, saved: Registration) -> oneshot::Receiver<Result<(), String>> {
     let scheme = scheme.to_owned();
-    off_thread(move || detach_now(&scheme, &previous))
+    off_thread(move || detach_now(&scheme, &saved))
 }
 
-fn detach_now(scheme: &str, previous: &Value) -> Result<(), String> {
+fn detach_now(scheme: &str, saved: &Registration) -> Result<(), String> {
     let mime_type = mime_type(scheme);
-    if current_default(&mime_type).as_deref() != Some(HANDLER_ID) {
-        return Ok(());
-    }
-    match previous.as_str().filter(|handler| !handler.is_empty() && *handler != HANDLER_ID) {
-        Some(previous) => set_default(&mime_type, previous)?,
-        None => {
+    let current = current_default(&mime_type);
+    match linux_detach_plan(current.as_deref(), &saved.previous) {
+        LinuxDetach::Nothing => return Ok(()),
+        LinuxDetach::SetDefault(previous) => set_default(&mime_type, &previous)?,
+        LinuxDetach::Remove => {
             let path = config_home()?.join("mimeapps.list");
             if let Ok(contents) = std::fs::read_to_string(&path)
                 && let Some(contents) = remove_mimeapps_association(&contents, &mime_type, HANDLER_ID)

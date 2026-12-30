@@ -35,6 +35,10 @@ const STORAGE_KEY: &str = "rscode.authenticationUriScheme";
 struct Registration {
     scheme: String,
     previous: Value,
+    /// The platform registration this record is about to install. Windows stores the protocol command so a later
+    /// run still recognizes its own association after the executable moves or attach is interrupted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attached: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -93,7 +97,7 @@ async fn register(request: Request) {
     }
     let saved = read_registration(&state_file);
     if let Some(older) = saved.as_ref().filter(|registration| registration.scheme != request.scheme) {
-        let restored = match platform::detach(&older.scheme, older.previous.clone()).await {
+        let restored = match platform::detach(&older.scheme, older.clone()).await {
             Ok(result) => result,
             Err(_) => Err("the registration worker stopped".to_owned()),
         };
@@ -106,8 +110,8 @@ async fn register(request: Request) {
             return;
         }
     }
-    let saved_previous = saved.as_ref().filter(|registration| registration.scheme == request.scheme).map(|registration| registration.previous.clone());
-    let previous = match platform::previous(&request.scheme, saved_previous).await {
+    let saved = saved.filter(|registration| registration.scheme == request.scheme);
+    let previous = match platform::previous(&request.scheme, saved).await {
         Ok(Ok(previous)) => previous,
         Ok(Err(error)) => {
             eprintln!("[uriScheme] reading the handler for {}: {error}", request.scheme);
@@ -118,7 +122,7 @@ async fn register(request: Request) {
             return;
         }
     };
-    let registration = Registration { scheme: request.scheme.clone(), previous };
+    let registration = Registration { scheme: request.scheme.clone(), previous, attached: attached_identity(&request.scheme) };
     if let Err(error) = write_registration(&state_file, &registration) {
         eprintln!("[uriScheme] saving recovery data for {}: {error}", request.scheme);
         return;
@@ -147,6 +151,18 @@ fn read_registration(state_file: &Path) -> Option<Registration> {
     let storage = FileStorage::open(state_file);
     let value = storage.get_item(STORAGE_KEY)?.clone();
     serde_json::from_value(value).ok()
+}
+
+fn attached_identity(scheme: &str) -> Option<Value> {
+    #[cfg(target_os = "windows")]
+    {
+        self::windows::attached_identity(scheme)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = scheme;
+        None
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -303,6 +319,37 @@ fn remove_mimeapps_association(contents: &str, mime_type: &str, handler: &str) -
     changed.then_some(output)
 }
 
+#[cfg(any(target_os = "linux", test))]
+const HANDLER_ID: &str = "rscode-uri-handler.desktop";
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_previous(current: Option<String>, previous: Option<Value>) -> Value {
+    if current.as_deref() == Some(HANDLER_ID) {
+        previous.unwrap_or(Value::Null)
+    } else {
+        current.map_or(Value::Null, Value::String)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LinuxDetach {
+    Nothing,
+    SetDefault(String),
+    Remove,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_detach_plan(current: Option<&str>, previous: &Value) -> LinuxDetach {
+    if current != Some(HANDLER_ID) {
+        return LinuxDetach::Nothing;
+    }
+    match previous.as_str().filter(|handler| !handler.is_empty() && *handler != HANDLER_ID) {
+        Some(previous) => LinuxDetach::SetDefault(previous.to_owned()),
+        None => LinuxDetach::Remove,
+    }
+}
+
 #[cfg(any(target_os = "windows", test))]
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct RegistryValue {
@@ -320,8 +367,76 @@ struct RegistryHandler {
 }
 
 #[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsAttachState {
+    /// The current association is the one this app registered, including after its executable moved.
+    Ours,
+    /// The registry still holds the previously captured handler.
+    PreviousUnchanged,
+    /// The association carries part of this app's registration, as an interrupted attach leaves it.
+    Partial,
+    /// Another application owns the association; its handler must be captured instead of overwritten.
+    Other,
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn windows_protocol_command(executable: &Path) -> String {
     format!("\"{}\" --open-url \"%1\"", executable.display())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_protocol_name() -> String {
+    format!("{} URL", crate::product::name_long())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn registry_value_text(value: &RegistryValue) -> Option<String> {
+    if !matches!(value.kind, 1 | 2) {
+        return None;
+    }
+    let units: Vec<u16> = value.bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let units = units.strip_suffix(&[0]).unwrap_or(&units);
+    Some(String::from_utf16_lossy(units))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_attach_state(
+    captured: &RegistryHandler,
+    current_command_is_ours: bool,
+    previous: &Value,
+    attached_command: Option<&str>,
+    expected_name: &str,
+) -> WindowsAttachState {
+    let current_command = captured.command.as_ref().and_then(registry_value_text);
+    if current_command_is_ours || (attached_command.is_some() && current_command.as_deref() == attached_command) {
+        return WindowsAttachState::Ours;
+    }
+    let saved = if previous.is_null() {
+        RegistryHandler::default()
+    } else {
+        match serde_json::from_value(previous.clone()) {
+            Ok(saved) => saved,
+            Err(_) => return WindowsAttachState::Other,
+        }
+    };
+    if captured == &saved {
+        return WindowsAttachState::PreviousUnchanged;
+    }
+    let previous_command = saved.command.as_ref().and_then(registry_value_text);
+    if let Some(command) = current_command.as_deref()
+        && previous_command.as_deref() != Some(command)
+        && attached_command != Some(command)
+    {
+        return WindowsAttachState::Other;
+    }
+    let name_is_ours = captured.name.as_ref().and_then(registry_value_text).as_deref() == Some(expected_name);
+    let protocol_is_ours = captured.url_protocol.as_ref().and_then(registry_value_text).as_deref() == Some("");
+    let empty_key_created = !saved.key_existed && captured.key_existed && captured.name.is_none() && captured.url_protocol.is_none() && captured.command.is_none();
+    if name_is_ours || protocol_is_ours || empty_key_created {
+        WindowsAttachState::Partial
+    } else {
+        WindowsAttachState::Other
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +483,22 @@ mod tests {
     }
 
     #[test]
+    fn a_linux_previous_handler_survives_our_own_registration() {
+        let previous = Some(Value::String("code.desktop".into()));
+        assert_eq!(linux_previous(Some(HANDLER_ID.into()), previous.clone()), Value::String("code.desktop".into()));
+        assert_eq!(linux_previous(Some("other.desktop".into()), previous), Value::String("other.desktop".into()));
+        assert_eq!(linux_previous(None, Some(Value::String("code.desktop".into()))), Value::Null);
+    }
+
+    #[test]
+    fn a_linux_detach_restores_or_removes_only_our_association() {
+        assert_eq!(linux_detach_plan(Some("other.desktop"), &Value::String("code.desktop".into())), LinuxDetach::Nothing);
+        assert_eq!(linux_detach_plan(Some(HANDLER_ID), &Value::String("code.desktop".into())), LinuxDetach::SetDefault("code.desktop".into()));
+        assert_eq!(linux_detach_plan(Some(HANDLER_ID), &Value::Null), LinuxDetach::Remove);
+        assert_eq!(linux_detach_plan(Some(HANDLER_ID), &Value::String(HANDLER_ID.into())), LinuxDetach::Remove);
+    }
+
+    #[test]
     fn a_windows_handler_passes_the_url_through_the_open_url_flag() {
         assert_eq!(windows_protocol_command(Path::new(r"C:\Program Files\RSCode\rscode.exe")), r#""C:\Program Files\RSCode\rscode.exe" --open-url "%1""#);
     }
@@ -382,5 +513,53 @@ mod tests {
         };
         let json = serde_json::to_value(&backup).unwrap();
         assert_eq!(serde_json::from_value::<RegistryHandler>(json).unwrap(), backup);
+    }
+
+    #[test]
+    fn a_windows_moved_install_keeps_the_saved_previous_handler() {
+        let previous = serde_json::to_value(RegistryHandler {
+            key_existed: true,
+            name: Some(RegistryValue { kind: 1, bytes: b"V\0S\0\0\0".to_vec() }),
+            url_protocol: Some(RegistryValue { kind: 1, bytes: vec![0, 0] }),
+            command: Some(RegistryValue { kind: 1, bytes: b"v\0s\0\0\0".to_vec() }),
+        })
+        .unwrap();
+        let captured = RegistryHandler {
+            key_existed: true,
+            name: Some(RegistryValue { kind: 1, bytes: b"R\0S\0C\0o\0d\0e\0 \0U\0R\0L\0\0\0".to_vec() }),
+            url_protocol: Some(RegistryValue { kind: 1, bytes: vec![0, 0] }),
+            command: Some(RegistryValue { kind: 1, bytes: b"o\0l\0d\0-\0r\0s\0c\0o\0d\0e\0\0\0".to_vec() }),
+        };
+        let state = windows_attach_state(&captured, false, &previous, Some("old-rscode"), "RSCode URL");
+        assert_eq!(state, WindowsAttachState::Ours);
+    }
+
+    #[test]
+    fn a_windows_partial_attach_is_recovered_before_a_new_snapshot() {
+        let captured = RegistryHandler {
+            key_existed: true,
+            name: Some(RegistryValue { kind: 1, bytes: b"R\0S\0C\0o\0d\0e\0 \0U\0R\0L\0\0\0".to_vec() }),
+            url_protocol: Some(RegistryValue { kind: 1, bytes: vec![0, 0] }),
+            command: None,
+        };
+        assert_eq!(windows_attach_state(&captured, false, &Value::Null, Some("new-rscode"), "RSCode URL"), WindowsAttachState::Partial);
+    }
+
+    #[test]
+    fn a_windows_other_application_is_not_overwritten() {
+        let previous = serde_json::to_value(RegistryHandler {
+            key_existed: true,
+            name: Some(RegistryValue { kind: 1, bytes: b"V\0S\0\0\0".to_vec() }),
+            url_protocol: Some(RegistryValue { kind: 1, bytes: vec![0, 0] }),
+            command: Some(RegistryValue { kind: 1, bytes: b"v\0s\0\0\0".to_vec() }),
+        })
+        .unwrap();
+        let captured = RegistryHandler {
+            key_existed: true,
+            name: Some(RegistryValue { kind: 1, bytes: b"R\0S\0C\0o\0d\0e\0 \0U\0R\0L\0\0\0".to_vec() }),
+            url_protocol: Some(RegistryValue { kind: 1, bytes: vec![0, 0] }),
+            command: Some(RegistryValue { kind: 1, bytes: b"o\0t\0h\0e\0r\0\0\0".to_vec() }),
+        };
+        assert_eq!(windows_attach_state(&captured, false, &previous, Some("new-rscode"), "RSCode URL"), WindowsAttachState::Other);
     }
 }

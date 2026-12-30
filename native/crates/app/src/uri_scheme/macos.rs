@@ -9,16 +9,16 @@ use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSString, NSURL};
 use serde_json::Value;
 
-pub(super) fn previous(scheme: &str, previous: Option<Value>) -> oneshot::Receiver<Result<Value, String>> {
+use super::Registration;
+
+pub(super) fn previous(scheme: &str, saved: Option<Registration>) -> oneshot::Receiver<Result<Value, String>> {
     let application = match current_application() {
         Ok(application) => application,
         Err(error) => return completed(Err(error)),
     };
     let current = handler_for_scheme(scheme);
-    if current.as_deref().is_some_and(|handler| same_application(handler, &application)) {
-        return completed(Ok(previous.unwrap_or(Value::Null)));
-    }
-    completed(Ok(current.map_or(Value::Null, |path| Value::String(path.to_string_lossy().into_owned()))))
+    let current_is_ours = current.as_deref().is_some_and(|handler| same_application(handler, &application));
+    completed(Ok(selected_previous(current_is_ours, saved.map(|registration| registration.previous), current)))
 }
 
 pub(super) fn attach(scheme: &str) -> oneshot::Receiver<Result<(), String>> {
@@ -36,8 +36,7 @@ pub(super) fn attach(scheme: &str) -> oneshot::Receiver<Result<(), String>> {
     set_handler(&application, scheme, ())
 }
 
-pub(super) fn detach(scheme: &str, previous: Value) -> oneshot::Receiver<Result<(), String>> {
-    let Some(previous) = previous.as_str() else { return completed(Ok(())) };
+pub(super) fn detach(scheme: &str, saved: Registration) -> oneshot::Receiver<Result<(), String>> {
     let application = match current_application() {
         Ok(application) => application,
         Err(error) => return completed(Err(error)),
@@ -45,16 +44,38 @@ pub(super) fn detach(scheme: &str, previous: Value) -> oneshot::Receiver<Result<
     if !handler_for_scheme(scheme).as_deref().is_some_and(|handler| same_application(handler, &application)) {
         return completed(Ok(()));
     }
-    let previous = Path::new(previous);
-    if !previous.is_dir() {
-        eprintln!("[uriScheme] the previous application {} is no longer installed", previous.display());
-        return completed(Ok(()));
+    let previous = match restoration_target(&saved.previous, Path::is_dir, |path| declares_scheme(path, scheme)) {
+        Some(Ok(path)) => path,
+        Some(Err(message)) => {
+            eprintln!("[uriScheme] {message}");
+            return completed(Ok(()));
+        }
+        None => return completed(Ok(())),
+    };
+    set_handler(&previous, scheme, ())
+}
+
+fn selected_previous(current_is_ours: bool, previous: Option<Value>, current: Option<PathBuf>) -> Value {
+    if current_is_ours {
+        previous.unwrap_or(Value::Null)
+    } else {
+        current.map_or(Value::Null, |path| Value::String(path.to_string_lossy().into_owned()))
     }
-    if let Err(error) = declares_scheme(previous, scheme) {
-        eprintln!("[uriScheme] the previous application cannot reopen {scheme}: {error}");
-        return completed(Ok(()));
+}
+
+fn restoration_target(
+    previous: &Value,
+    is_directory: impl Fn(&Path) -> bool,
+    declares: impl Fn(&Path) -> Result<(), String>,
+) -> Option<Result<PathBuf, String>> {
+    let previous = Path::new(previous.as_str()?);
+    if !is_directory(previous) {
+        return Some(Err(format!("the previous application {} is no longer installed", previous.display())));
     }
-    set_handler(previous, scheme, ())
+    if let Err(error) = declares(previous) {
+        return Some(Err(format!("the previous application cannot reopen the scheme: {error}")));
+    }
+    Some(Ok(previous.to_path_buf()))
 }
 
 fn current_application() -> Result<PathBuf, String> {
@@ -136,6 +157,22 @@ fn same_application(left: &Path, right: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_macos_registration_keeps_the_saved_previous_handler() {
+        assert_eq!(selected_previous(true, Some(Value::String("/Applications/Visual Studio Code.app".into())), Some(PathBuf::from("/Applications/RSCode.app"))), Value::String("/Applications/Visual Studio Code.app".into()));
+        assert_eq!(selected_previous(false, Some(Value::String("/Applications/Visual Studio Code.app".into())), Some(PathBuf::from("/Applications/Other.app"))), Value::String("/Applications/Other.app".into()));
+        assert_eq!(selected_previous(false, None, None), Value::Null);
+    }
+
+    #[test]
+    fn a_macos_previous_application_is_restored_only_when_it_can_handle_the_scheme() {
+        let path = Value::String("/Applications/Previous.app".into());
+        assert_eq!(restoration_target(&path, |_| true, |_| Ok(())), Some(Ok(PathBuf::from("/Applications/Previous.app"))));
+        assert!(matches!(restoration_target(&path, |_| false, |_| Ok(())), Some(Err(message)) if message.contains("no longer installed")));
+        assert!(matches!(restoration_target(&path, |_| true, |_| Err("not declared".into())), Some(Err(message)) if message.contains("cannot reopen")));
+        assert_eq!(restoration_target(&Value::Null, |_| true, |_| Ok(())), None);
+    }
 
     #[test]
     fn reads_the_url_schemes_declared_by_the_bundle() {
