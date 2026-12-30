@@ -9,6 +9,8 @@ use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, Type};
 use super::{RegistryHandler, RegistryValue, off_thread, windows_protocol_command};
 
 const URL_PROTOCOL_VALUE: &str = "URL Protocol";
+const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+const HRESULT_PATH_NOT_FOUND: i32 = 0x8007_0003_u32 as i32;
 
 pub(super) fn previous(scheme: &str, previous: Option<Value>) -> oneshot::Receiver<Result<Value, String>> {
     let scheme = scheme.to_owned();
@@ -53,7 +55,7 @@ fn detach_now(scheme: &str, previous: &Value) -> Result<(), String> {
         let base = key_path(scheme);
         let (_, current_command) = capture(&base);
         if current_command.as_deref().is_some_and(is_our_command) {
-            let _ = CURRENT_USER.remove_tree(&base);
+            remove_tree(CURRENT_USER, &base)?;
         }
         return Ok(());
     }
@@ -64,10 +66,10 @@ fn detach_now(scheme: &str, previous: &Value) -> Result<(), String> {
         return Ok(());
     }
     if !previous.key_existed {
-        let _ = CURRENT_USER.remove_tree(&base);
+        remove_tree(CURRENT_USER, &base)?;
         return Ok(());
     }
-    let Ok(key) = CURRENT_USER.options().read().write().open(&base) else { return Ok(()) };
+    let key = CURRENT_USER.create(&base).map_err(|error| format!("opening {base} for restore: {error}"))?;
     restore_value(&key, "", previous.name.as_ref())?;
     restore_value(&key, URL_PROTOCOL_VALUE, previous.url_protocol.as_ref())?;
     match previous.command.as_ref() {
@@ -76,8 +78,10 @@ fn detach_now(scheme: &str, previous: &Value) -> Result<(), String> {
             restore_value(&command_key, "", Some(value))?;
         }
         None => {
-            if let Ok(command_key) = CURRENT_USER.options().read().write().open(format!(r"{base}\shell\open\command")) {
-                command_key.remove_value("").map_err(|error| format!(r"removing {base}\shell\open\command: {error}"))?;
+            match CURRENT_USER.options().read().write().open(format!(r"{base}\shell\open\command")) {
+                Ok(command_key) => remove_value(&command_key, "")?,
+                Err(error) if matches!(error.code().0, HRESULT_FILE_NOT_FOUND | HRESULT_PATH_NOT_FOUND) => {}
+                Err(error) => return Err(format!(r"opening {base}\shell\open\command: {error}")),
             }
         }
     }
@@ -133,7 +137,23 @@ fn read_value(key: &Key, name: &str) -> Option<(RegistryValue, Option<String>)> 
 fn restore_value(key: &Key, name: &str, value: Option<&RegistryValue>) -> Result<(), String> {
     match value {
         Some(value) => key.set_bytes(name, Type::from(value.kind), &value.bytes).map_err(|error| format!("restoring {name}: {error}")),
-        None => key.remove_value(name).map_err(|error| format!("removing {name}: {error}")),
+        None => remove_value(key, name),
+    }
+}
+
+fn remove_value(key: &Key, name: &str) -> Result<(), String> {
+    match key.remove_value(name) {
+        Ok(()) => Ok(()),
+        Err(error) if matches!(error.code().0, HRESULT_FILE_NOT_FOUND | HRESULT_PATH_NOT_FOUND) => Ok(()),
+        Err(error) => Err(format!("removing {name}: {error}")),
+    }
+}
+
+fn remove_tree(key: &Key, path: &str) -> Result<(), String> {
+    match key.remove_tree(path) {
+        Ok(()) => Ok(()),
+        Err(error) if matches!(error.code().0, HRESULT_FILE_NOT_FOUND | HRESULT_PATH_NOT_FOUND) => Ok(()),
+        Err(error) => Err(format!("removing {path}: {error}")),
     }
 }
 

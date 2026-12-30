@@ -350,7 +350,8 @@ mod tests {
         file.load_from_data(&entry, gtk::glib::KeyFileFlags::NONE).unwrap();
         let exec = file.string("Desktop Entry", "Exec").unwrap();
         let arguments: Vec<String> = gtk::glib::shell_parse_argv(exec.as_str()).unwrap().into_iter().map(|argument| argument.to_string_lossy().into_owned()).collect();
-        assert_eq!(arguments, [executable, "--open-url", "%U"]);
+        // shell_parse_argv does not expand desktop-entry field codes, so `%` stays doubled.
+        assert_eq!(arguments, ["/opt/RSCode $`\"\\100%%/rscode", "--open-url", "%U"]);
     }
 
     #[test]
